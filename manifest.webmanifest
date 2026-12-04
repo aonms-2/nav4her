@@ -1,0 +1,18 @@
+{
+  "name": "去哪儿 · 宝贝导航",
+  "short_name": "去哪儿",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fff6f8",
+  "theme_color": "#ff6b93",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
