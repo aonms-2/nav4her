@@ -29,6 +29,9 @@ self.addEventListener("fetch", e => {
   // 只接管自己的页面资源；高德/苹果/百度的链接不拦
   if (url.origin !== self.location.origin) return;
 
+  // 云配置文件永远走网络，否则会拿到旧配置（这个文件就是靠它更新地点的）
+  if (url.pathname.endsWith("cloud.json")) return;
+
   e.respondWith(
     caches.match(req, { ignoreSearch: true }).then(hit => {
       const network = fetch(req)

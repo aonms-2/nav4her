@@ -608,6 +608,12 @@ async function boot() {
   } catch (e) { console.warn("照片库不可用", e); }
 
   render();
+
+  // 后台拉一次云配置：她绑过口令就会自动更新，没绑就什么也不做
+  syncFromCloud(false).then(s => {
+    if (s === "updated") { toast("配置已更新到最新"); render(); }
+  }).catch(() => {});
+
   window.addEventListener("hashchange", render);
   window.addEventListener("online",  () => { keepScroll = true; render(); });
   window.addEventListener("offline", () => { keepScroll = true; render(); });
@@ -888,14 +894,32 @@ function viewManage() {
     <button class="btn" data-act="save-city">保存城市</button>
 
     <div class="hr"></div>
-    <h2 class="sec">备份</h2>
-    <button class="btn" data-act="export">导出全部（含照片）</button>
-    <button class="btn" data-act="import">从备份导入</button>
+    <h2 class="sec">她的手机自动更新</h2>
+    <div class="hint" style="font-size:13px;color:var(--sub);line-height:1.65;margin-bottom:12px">
+      绑定一次，她以后每次打开都会自动拉最新配置，<strong>她不用做任何操作</strong>。<br>
+      文件是加密的：仓库虽然是公开的，别人只能看到一串密文，看不到地址和照片。
+    </div>
+    <button class="btn primary" data-act="cloud-export">① 生成 cloud.json（加密）</button>
+    ${meta.pass
+      ? `<button class="btn" data-act="cloud-check">② 立即检查更新（已绑定）</button>
+         <button class="linkbtn" data-act="cloud-unbind">取消绑定</button>`
+      : `<button class="btn" data-act="cloud-bind">② 在这台手机绑定口令</button>`}
+    <div class="footnote">生成后把 cloud.json 上传到 GitHub 仓库根目录（覆盖旧的），她下次打开就更新了。<br>
+      这台手机：${meta.pass ? "已绑定向导" : "还没绑定口令"}</div>
+
+    <div class="hr"></div>
+    <h2 class="sec">手动同步 / 备份</h2>
+    <div class="hint" style="font-size:13px;color:var(--sub);line-height:1.65;margin-bottom:12px">
+      地点、电话都存在<strong>各自的手机</strong>里，不会自动同步。你在自己手机改完，走一遍：
+      <br>① 点下面的「导出」 ② 微信把文件发给她 ③ 她在 App 里点「从备份导入」
+      <br>导入会<strong>整个替换</strong>她手机上的地点，所以导出的一定是最新的那份。
+    </div>
+    <button class="btn primary" data-act="export">① 导出全部（含照片）</button>
+    <button class="btn" data-act="import">③ 从备份导入</button>
     <input type="file" id="importFile" accept=".json,application/json" hidden>
     <div class="footnote">${places.length} 个地点 · ${photoURLs.size} 张照片<br>
       上次导出：${lastExportText()}</div>
-    <div class="footnote">换手机、或想帮她一次性录好，用导出/导入最快。<br>
-      坐标怎么找：手机高德长按地点 → 分享 → 复制链接，粘贴到编辑页会自动识别。</div>`;
+    <div class="footnote">坐标怎么找：手机高德长按地点 → 分享 → 复制链接，粘贴到编辑页会自动识别。</div>`;
 }
 
 /* =========================================================
@@ -1255,25 +1279,64 @@ const ACTIONS = {
 
   async export() {
     try {
-      const all = await photoAll();
-      const used = new Set();
-      places.forEach(p => p.steps.forEach(s => { if (s.photoKey) used.add(s.photoKey); }));
-      const photos = {};
-      for (const row of all) {
-        if (!used.has(row.key)) continue;
-        photos[row.key] = await blobToDataURL(row.blob);
-      }
-      const data = { app: "nav4her", version: 1, exportedAt: new Date().toISOString(), places, photos };
-      const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "导航备份-" + new Date().toISOString().slice(0, 10) + ".json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      const payload = await buildPayload();
+      const data = Object.assign({ app: "nav4her", version: 2, exportedAt: payload.updatedAt }, payload);
+      downloadBlob(new Blob([JSON.stringify(data)], { type: "application/json" }),
+        "导航备份-" + new Date().toISOString().slice(0, 10) + ".json");
       meta.lastExport = new Date().toISOString();
       saveMeta();
       toast("已导出");
     } catch (e) { toast("导出失败：" + e.message); }
+  },
+
+  async "cloud-export"() {
+    if (!(window.crypto && crypto.subtle)) {
+      toast("这个环境不支持加密，需要用 https 打开");
+      return;
+    }
+    const pass = (prompt("设一个口令（至少 8 位；她那边要输同一个）", meta.pass || "") || "").trim();
+    if (!pass) return;
+    if (pass.length < 8) { toast("口令太短了，至少 8 位"); return; }
+    meta.pass = pass;
+    saveMeta();
+    toast("正在加密…");
+    try {
+      const payload = await buildPayload();
+      const wrapper = await encryptJSON(payload, pass);
+      downloadBlob(new Blob([JSON.stringify(wrapper)], { type: "application/json" }), "cloud.json");
+      // 记住这一版的版本号：这样就算忘了上传，自己下次打开也不会被旧配置覆盖
+      meta.cloudAt = payload.updatedAt;
+      meta.lastExport = new Date().toISOString();
+      saveMeta();
+      toast("已生成 cloud.json，传到仓库根目录覆盖");
+    } catch (e) {
+      toast("生成失败：" + e.message);
+    }
+  },
+
+  async "cloud-bind"() {
+    const pass = (prompt("输入口令（和生成 cloud.json 时一样）", meta.pass || "") || "").trim();
+    if (!pass) return;
+    meta.pass = pass;
+    meta.cloudAt = "";      // 强制重新比对
+    saveMeta();
+    toast("正在检查…");
+    await syncFromCloud(true);
+    render();
+  },
+
+  async "cloud-check"() {
+    toast("正在检查…");
+    await syncFromCloud(true);
+    render();
+  },
+
+  "cloud-unbind"() {
+    delete meta.pass;
+    delete meta.cloudAt;
+    saveMeta();
+    toast("已取消绑定");
+    render();
   },
 
   import() { const f = $("#importFile"); if (f) f.click(); }
@@ -1385,6 +1448,147 @@ function dataURLToBlob(dataUrl) {
   const u8 = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
   return new Blob([u8], { type: mime });
+}
+
+/* =========================================================
+ * 12.5 云同步：配置加密后放仓库，她打开自动拉
+ *    - AES-GCM 加密 + PBKDF2 派生密钥，口令只有你们知道
+ *    - 仓库是公开的，但文件内容是密文，看图看不到地址
+ * =======================================================*/
+const KDF_ITER = 150000;
+
+function bytesToB64(u8) {
+  let s = "";
+  const CH = 0x8000;
+  for (let i = 0; i < u8.length; i += CH) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+  }
+  return btoa(s);
+}
+function b64ToBytes(b64) {
+  const s = atob(b64);
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+
+async function deriveKey(pass, salt, iter) {
+  const base = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: iter || KDF_ITER, hash: "SHA-256" },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptJSON(obj, pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt);
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
+  return {
+    app: "nav4her", v: 1, alg: "AES-GCM", kdf: "PBKDF2-SHA256", iter: KDF_ITER,
+    salt: bytesToB64(salt), iv: bytesToB64(iv), data: bytesToB64(ct)
+  };
+}
+
+async function decryptJSON(wrapper, pass) {
+  const key = await deriveKey(pass, b64ToBytes(wrapper.salt), wrapper.iter);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64ToBytes(wrapper.iv) }, key, b64ToBytes(wrapper.data));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+/* 组装要同步的内容（不含打勾进度，进度留在她本机） */
+async function buildPayload() {
+  const all = await photoAll();
+  const used = new Set();
+  places.forEach(p => (p.steps || []).forEach(s => { if (s.photoKey) used.add(s.photoKey); }));
+  const photos = {};
+  for (const row of all) {
+    if (!used.has(row.key)) continue;
+    photos[row.key] = await blobToDataURL(row.blob);
+  }
+  return {
+    updatedAt: new Date().toISOString(),
+    meta: {
+      phone: meta.phone || "",
+      city: meta.city || "",
+      travelMode: meta.travelMode || "walk"
+    },
+    places: JSON.parse(JSON.stringify(places)),
+    photos
+  };
+}
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+/* 把云端配置套到本机：地点整个替换，打勾进度按地点 id 保留 */
+async function applyCloud(payload) {
+  for (const [key, dataUrl] of Object.entries(payload.photos || {})) {
+    if (photoURLs.has(key)) continue;
+    try {
+      const blob = dataURLToBlob(dataUrl);
+      await photoPut(key, blob);
+      photoURLs.set(key, URL.createObjectURL(blob));
+    } catch (e) { /* 单张失败不影响整体 */ }
+  }
+  places = (payload.places || []).map(p => Object.assign({}, p, {
+    id: p.id || uid(),
+    steps: Array.isArray(p.steps) ? p.steps.map(s => Object.assign({}, s)) : []
+  }));
+  savePlaces();
+  if (payload.meta) {
+    if (typeof payload.meta.phone === "string") meta.phone = payload.meta.phone;
+    if (typeof payload.meta.city === "string") meta.city = payload.meta.city;
+    if (TRAVEL[payload.meta.travelMode]) meta.travelMode = payload.meta.travelMode;
+  }
+  saveMeta();
+}
+
+/* 拉取并应用。返回状态字符串，方便提示 */
+async function syncFromCloud(verbose) {
+  if (!meta.pass) return "nopass";
+  if (location.protocol !== "https:") return "insecure";
+  if (!(window.crypto && crypto.subtle)) return "nocrypto";
+
+  let res;
+  try {
+    res = await fetch("./cloud.json?t=" + Date.now(), { cache: "no-store" });
+  } catch (e) {
+    return "offline";
+  }
+  if (!res.ok) {
+    if (verbose) toast("仓库里还没有 cloud.json，先把生成的文件传上去");
+    return "nofile";
+  }
+  let payload;
+  try {
+    payload = await decryptJSON(await res.json(), meta.pass);
+  } catch (e) {
+    if (verbose) toast("口令不对，或者文件损坏了");
+    return "badpass";
+  }
+  if (!payload || !Array.isArray(payload.places)) {
+    if (verbose) toast("这个文件不是导航配置");
+    return "bad";
+  }
+  // 只有云端比本机记录的更新才套用；相等或更旧都跳过
+  if (payload.updatedAt && meta.cloudAt && payload.updatedAt <= meta.cloudAt) {
+    if (verbose) toast("已经是最新的了");
+    return "same";
+  }
+  await applyCloud(payload);
+  meta.cloudAt = payload.updatedAt || new Date().toISOString();
+  saveMeta();
+  if (verbose) toast("已同步到最新配置");
+  return "updated";
 }
 
 /* =========================================================
@@ -1552,6 +1756,11 @@ async function handleImport(file) {
         await photoPut(key, blob);
         photoURLs.set(key, URL.createObjectURL(blob));
       } catch (e) { console.warn("照片导入失败", key); }
+    }
+    if (data.meta && typeof data.meta === "object") {
+      if (typeof data.meta.phone === "string") meta.phone = data.meta.phone.trim();
+      if (typeof data.meta.city === "string") meta.city = data.meta.city.trim();
+      if (TRAVEL[data.meta.travelMode]) meta.travelMode = data.meta.travelMode;
     }
     savePlaces();
     meta.done = {};
